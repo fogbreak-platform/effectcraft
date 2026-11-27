@@ -25,8 +25,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("cargo:rerun-if-changed=../../assets/app-icon/effectcraft.ico");
-    println!("cargo:rerun-if-changed=../../assets/app-icon/effectcraft-nightly.ico");
     println!("cargo:rerun-if-env-changed=EFFECTCRAFT_REQUIRE_WINRES");
     println!("cargo:rerun-if-env-changed=EFFECTCRAFT_VERSION");
     println!("cargo:rerun-if-env-changed=EFFECTCRAFT_OVERRIDE_VERSION");
@@ -66,10 +64,9 @@ fn main() {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set_icon(build_channel::windows_icon_path(nightly))
-        .set("ProductName", if nightly { "EffectCraft Nightly" } else { "EffectCraft" })
-        .set("FileDescription", if nightly { "EffectCraft Nightly motion graphics" } else { "EffectCraft motion graphics and visual effects" })
-        .set("LegalCopyright", "Copyright (c) 2026 The EffectCraft contributors. MIT OR Apache-2.0.")
+    res.set("ProductName", if nightly { "Fogbreak Effect Nightly" } else { "Fogbreak Effect" })
+        .set("FileDescription", if nightly { "Fogbreak Effect Nightly motion graphics" } else { "Fogbreak Effect motion graphics and visual effects" })
+        .set("LegalCopyright", "Copyright (c) 2026 Fogbreak contributors. MIT OR Apache-2.0.")
         .set("OriginalFilename", "effectcraft.exe")
         .set("InternalName", "effectcraft");
     if nightly {

@@ -1,0 +1,59 @@
+[package]
+name = "fogbreak-effect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fogbreak Effect — motion graphics and visual effects WebGPU/WASM host"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "fogbreak-effect"
+path = "src/main.rs"
+
+[dependencies]
+egui = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+effectcraft-engine = { workspace = true }
+effectcraft-export = { workspace = true }
+effectcraft-expr = { workspace = true }
+effectcraft-gpu = { workspace = true }
+effectcraft-host = { workspace = true }
+effectcraft-media = { workspace = true }
+effectcraft-project = { workspace = true }
+effectcraft-time = { workspace = true }
+effectcraft-ui-egui = { workspace = true }
+effectcraft-web = { path = "../apps/effectcraft-web" }
+eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+web-time = { workspace = true }
+base64 = "0.23"
+rfd = { workspace = true }
+wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "BlobPropertyBag",
+    "CustomEvent",
+    "CustomEventInit",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "HtmlAnchorElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "Location",
+    "MediaQueryList",
+    "Url",
+    "UrlSearchParams",
+    "Window",
+] }

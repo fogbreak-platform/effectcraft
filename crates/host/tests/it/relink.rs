@@ -7,7 +7,10 @@ use effectcraft_engine::project::ItemKind;
 use serde_json::json;
 
 fn icon() -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon/hicolor/16x16/apps/ai.storyteller.effectcraft.png")).unwrap()
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0x08, 0x7f, 0x9c, 0xff]));
+    let mut out = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    out
 }
 
 fn footage_paths(s: &effectcraft_engine::Session) -> Vec<(u64, String, bool)> {

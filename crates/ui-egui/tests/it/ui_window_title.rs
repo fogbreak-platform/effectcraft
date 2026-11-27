@@ -15,10 +15,10 @@ fn the_reported_title_follows_the_open_document() {
         .build_eframe(|_| EffectcraftApp::new(Session::default()));
     h.run_steps(3);
     let clean = h.state().window_title().to_owned();
-    assert!(clean.starts_with("EffectCraft - ") && !clean.ends_with(" *"), "{clean}");
+    assert!(clean.starts_with("Fogbreak Effect - ") && !clean.ends_with(" *"), "{clean}");
 
     h.state_mut().session.execute("comp.new", json!({"name": "Edited", "width": 64, "height": 64, "duration": 1})).unwrap();
     h.run_steps(3);
     let dirty = h.state().window_title().to_owned();
-    assert!(dirty.starts_with("EffectCraft - ") && dirty.ends_with(" *"), "{dirty}");
+    assert!(dirty.starts_with("Fogbreak Effect - ") && dirty.ends_with(" *"), "{dirty}");
 }

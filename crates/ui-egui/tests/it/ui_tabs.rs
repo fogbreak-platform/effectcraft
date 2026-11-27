@@ -336,8 +336,11 @@ impl egui::DroppedFile for Dropped {
 #[test]
 fn project_empty_area_double_click_and_dropped_files_import() {
     let (mut h, _, _) = harness();
-    let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/app-icon/hicolor/16x16/apps/ai.storyteller.effectcraft.png");
-    let png = std::fs::canonicalize(png).unwrap().to_string_lossy().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let png_path = dir.path().join("sample.png");
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0x08, 0x7f, 0x9c, 0xff]));
+    img.save_with_format(&png_path, image::ImageFormat::Png).unwrap();
+    let png = std::fs::canonicalize(&png_path).unwrap().to_string_lossy().to_string();
     let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (a, p) = (asked.clone(), png.clone());
     h.state_mut().hooks.pick_files = Some(Box::new(move |_| {
