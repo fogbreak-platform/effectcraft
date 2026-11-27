@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use effectcraft_time::Tick;
 use effectcraft_ui_egui::theme::ThemeKind;
 use effectcraft_ui_egui::{ControlRequest, EffectcraftApp, control, menus};
-use effectcraft_web::files;
+use crate::web_host::files;
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;

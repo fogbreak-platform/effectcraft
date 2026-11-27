@@ -6,6 +6,8 @@
 #[cfg(target_arch = "wasm32")]
 mod host_bridge;
 mod theme;
+#[cfg(target_arch = "wasm32")]
+pub mod web_host;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
@@ -31,7 +33,7 @@ mod web {
     use effectcraft_engine::Session;
     use effectcraft_ui_egui::theme::ThemeKind;
     use effectcraft_ui_egui::{ControlRequest, EffectcraftApp, gpu_failure};
-    use effectcraft_web::{audio, browse, files, persist, storage};
+    use crate::web_host::{audio, browse, files, persist, storage};
     use serde_json::json;
     use wasm_bindgen::JsCast;
 
@@ -84,6 +86,7 @@ mod web {
         effectcraft_ui_egui::framework::install_headless(ctx);
         EffectcraftApp::install_ime_reset_hooks(ctx);
         CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+        crate::web_host::set_ctx(ctx);
         theme::apply_palette(ctx, dark);
 
         let gpu_failures = gpu_failure::GpuFailureBridge::new(ctx);
@@ -189,6 +192,8 @@ mod web {
 
         fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
             CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+            crate::web_host::set_ctx(ctx);
+            crate::web_host::drain_posts(&mut self.app);
             let actions = ACTIONS.with(|a| std::mem::take(&mut *a.borrow_mut()));
             for f in actions {
                 f(&mut self.app);

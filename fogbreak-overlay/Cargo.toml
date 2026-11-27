@@ -26,7 +26,6 @@ effectcraft-media = { workspace = true }
 effectcraft-project = { workspace = true }
 effectcraft-time = { workspace = true }
 effectcraft-ui-egui = { workspace = true }
-effectcraft-web = { path = "../apps/effectcraft-web" }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
 image = { workspace = true }
 serde = { workspace = true }
@@ -48,11 +47,14 @@ web-sys = { version = "0.3", features = [
     "Event",
     "EventTarget",
     "File",
+    "FileList",
     "HtmlAnchorElement",
     "HtmlCanvasElement",
     "HtmlElement",
+    "HtmlInputElement",
     "Location",
     "MediaQueryList",
+    "Navigator",
     "Url",
     "UrlSearchParams",
     "Window",
