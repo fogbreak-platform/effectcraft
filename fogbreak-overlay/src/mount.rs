@@ -28,6 +28,7 @@ thread_local! {
     static PRIMARY_APP: RefCell<Option<Rc<RefCell<FogbreakEffectApp>>>> = const { RefCell::new(None) };
     static PRIMARY_BRIDGE: RefCell<Option<SharedBridge>> = const { RefCell::new(None) };
     static PRIMARY_HANDLE_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LOGIC_OWNER_HANDLE: RefCell<Option<String>> = const { RefCell::new(None) };
     static SLICE_VIEWS: RefCell<Vec<Rc<RefCell<EffectSliceView>>>> = const { RefCell::new(Vec::new()) };
     static SHARED_WGPU: RefCell<Option<eframe::egui_wgpu::WgpuSetupExisting>> = const { RefCell::new(None) };
 }
@@ -112,7 +113,7 @@ pub fn normalize_slice(slice: PanelSlice) -> PanelSlice {
     }
 }
 
-fn panel_kind_for_slice(slice: PanelSlice) -> Option<PanelKind> {
+pub fn panel_kind_for_slice(slice: PanelSlice) -> Option<PanelKind> {
     match normalize_slice(slice) {
         PanelSlice::Full => None,
         PanelSlice::NodeGraph => Some(PanelKind::Flowchart),
@@ -154,6 +155,49 @@ pub fn primary_bridge() -> Option<SharedBridge> {
     PRIMARY_BRIDGE.with(|cell| cell.borrow().clone())
 }
 
+fn is_handle_mounted(handle_id: &str) -> bool {
+    REGISTRY.with(|r| {
+        r.borrow()
+            .get(handle_id)
+            .is_some_and(|rec| rec.state == MountLifecycleState::Mounted)
+    })
+}
+
+pub fn is_active_logic_owner(handle_id: &str) -> bool {
+    LOGIC_OWNER_HANDLE.with(|cell| {
+        let mut owner = cell.borrow_mut();
+        match owner.as_deref() {
+            Some(current) if current == handle_id => true,
+            Some(current) if is_handle_mounted(current) => false,
+            _ => {
+                *owner = Some(handle_id.to_string());
+                true
+            }
+        }
+    })
+}
+
+pub fn is_active_primary_owner() -> bool {
+    let hid = PRIMARY_HANDLE_ID.with(|cell| cell.borrow().clone());
+    match hid {
+        Some(id) => is_active_logic_owner(&id),
+        None => true,
+    }
+}
+
+pub fn primary_slice_and_chrome() -> Option<(PanelSlice, EmbeddedChrome)> {
+    let hid = PRIMARY_HANDLE_ID.with(|cell| cell.borrow().clone())?;
+    SLICE_VIEWS.with(|list| {
+        list.borrow()
+            .iter()
+            .find(|v| v.borrow().handle_id == hid)
+            .map(|v| {
+                let vb = v.borrow();
+                (vb.slice, vb.chrome)
+            })
+    })
+}
+
 /// `SliceApp` implementation sharing the primary `Rc<RefCell<FogbreakEffectApp>>`.
 pub struct EffectSliceView {
     pub handle_id: String,
@@ -161,6 +205,10 @@ pub struct EffectSliceView {
     pub chrome: EmbeddedChrome,
     pub canvas: Option<HtmlCanvasElement>,
     pub primary: Option<Rc<RefCell<FogbreakEffectApp>>>,
+    pub runner: Option<eframe::WebRunner>,
+    pub egui_ctx: Option<egui::Context>,
+    pub parked: bool,
+    pub disposed: bool,
 }
 
 impl EffectSliceView {
@@ -502,16 +550,104 @@ fn attach_viewport_listeners(canvas: &HtmlCanvasElement, handle_id: String) {
     on_focus.forget();
 }
 
-fn paint_slice_canvas(canvas: &HtmlCanvasElement, view: &EffectSliceView) {
-    let Ok(Some(ctx_val)) = canvas.get_context("2d") else { return };
-    let Ok(ctx2d) = ctx_val.dyn_into::<web_sys::CanvasRenderingContext2d>() else { return };
-    let w = f64::from(canvas.width().max(1));
-    let h = f64::from(canvas.height().max(1));
-    ctx2d.set_fill_style_str(fogbreak_craft_theme::MONTEREY_SHALE_HEX);
-    ctx2d.fill_rect(0.0, 0.0, w, h);
-    ctx2d.set_fill_style_str(fogbreak_craft_theme::CARMEL_STONE_HEX);
-    let label = format!("Fogbreak Effect [{}]", view.slice.as_str());
-    let _ = ctx2d.fill_text(&label, 12.0, 24.0);
+struct EffectSliceRunner {
+    handle_id: String,
+    view: Rc<RefCell<EffectSliceView>>,
+    fonts_ready: bool,
+}
+
+impl eframe::App for EffectSliceRunner {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let (parked, disposed, primary) = {
+            let v = self.view.borrow();
+            (v.parked, v.disposed, v.primary.clone().or_else(primary_app))
+        };
+        if parked || disposed {
+            return;
+        }
+        if let Some(primary) = primary
+            && let Ok(mut web) = primary.try_borrow_mut()
+        {
+            eframe::App::raw_input_hook(&mut *web, ctx, raw_input);
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let (parked, disposed, primary) = {
+            let v = self.view.borrow();
+            (v.parked, v.disposed, v.primary.clone().or_else(primary_app))
+        };
+        if parked || disposed || !is_active_logic_owner(&self.handle_id) {
+            return;
+        }
+        if let Some(primary) = primary
+            && let Ok(mut web) = primary.try_borrow_mut()
+        {
+            eframe::App::logic(&mut *web, ctx, frame);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let (parked, disposed, slice, chrome, primary) = {
+            let v = self.view.borrow();
+            (
+                v.parked,
+                v.disposed,
+                v.slice,
+                v.chrome,
+                v.primary.clone().or_else(primary_app),
+            )
+        };
+        if parked || disposed {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        if let Some(primary) = primary
+            && let Ok(mut web) = primary.try_borrow_mut()
+        {
+            if !self.fonts_ready {
+                self.fonts_ready = true;
+                effectcraft_ui_egui::theme::install(&ctx, &web.app.tokens, "en");
+                crate::theme::apply_palette(&ctx, web.dark());
+            }
+            web.render_slice(ui, frame, slice, chrome);
+            crate::theme::apply_palette(&ctx, web.dark());
+        }
+    }
+}
+
+async fn start_slice_runner(
+    view: &Rc<RefCell<EffectSliceView>>,
+    canvas: HtmlCanvasElement,
+) -> Result<(), String> {
+    let existing = ensure_existing_wgpu(&canvas).await?;
+    let mut web_options = eframe::WebOptions::default();
+    web_options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(existing);
+    let runner = eframe::WebRunner::new();
+    let view_for_app = Rc::clone(view);
+    let handle_id = view.borrow().handle_id.clone();
+    {
+        let mut v = view.borrow_mut();
+        v.canvas = Some(canvas.clone());
+        v.parked = false;
+        v.disposed = false;
+        v.runner = Some(runner.clone());
+    }
+    runner
+        .start(
+            canvas,
+            web_options,
+            Box::new(move |cc| {
+                view_for_app.borrow_mut().egui_ctx = Some(cc.egui_ctx.clone());
+                Ok(Box::new(EffectSliceRunner {
+                    handle_id,
+                    view: view_for_app,
+                    fonts_ready: false,
+                }))
+            }),
+        )
+        .await
+        .map_err(|e| format!("WebRunner start failed: {e:?}"))
 }
 
 fn lifecycle_str(state: MountLifecycleState) -> &'static str {
@@ -567,9 +703,24 @@ fn build_js_mount_handle(
 
     let hid_park = rec.handle_id.clone();
     let h_park = handle.clone();
+    let v_park = Rc::clone(&view);
     install_async_method(&handle, "park", move |_, _| {
         REGISTRY.with(|r| {
             r.borrow_mut().park(&hid_park);
+        });
+        let runner = {
+            let mut v = v_park.borrow_mut();
+            v.parked = true;
+            v.runner.take()
+        };
+        if let Some(r) = runner {
+            r.destroy();
+        }
+        LOGIC_OWNER_HANDLE.with(|cell| {
+            let mut owner = cell.borrow_mut();
+            if owner.as_deref() == Some(&hid_park) {
+                *owner = None;
+            }
         });
         sync_handle_props(&h_park, &hid_park);
         js_sys::Promise::resolve(&JsValue::UNDEFINED)
@@ -579,15 +730,24 @@ fn build_js_mount_handle(
     let h_resume = handle.clone();
     let v_resume = Rc::clone(&view);
     install_async_method(&handle, "resume", move |canvas_arg, _| {
-        REGISTRY.with(|r| {
-            r.borrow_mut().resume(&hid_resume);
-        });
-        if let Ok(c) = canvas_arg.dyn_into::<HtmlCanvasElement>() {
-            v_resume.borrow_mut().canvas = Some(c.clone());
-            paint_slice_canvas(&c, &v_resume.borrow());
-        }
-        sync_handle_props(&h_resume, &hid_resume);
-        js_sys::Promise::resolve(&JsValue::UNDEFINED)
+        let hid_c = hid_resume.clone();
+        let h_c = h_resume.clone();
+        let v_c = Rc::clone(&v_resume);
+        wasm_bindgen_futures::future_to_promise(async move {
+            let target_canvas = canvas_arg
+                .dyn_into::<HtmlCanvasElement>()
+                .ok()
+                .or_else(|| v_c.borrow().canvas.clone())
+                .ok_or_else(|| JsValue::from_str("missing canvas for resume"))?;
+            REGISTRY.with(|r| {
+                r.borrow_mut().resume(&hid_c);
+            });
+            start_slice_runner(&v_c, target_canvas)
+                .await
+                .map_err(|e| JsValue::from_str(&e))?;
+            sync_handle_props(&h_c, &hid_c);
+            Ok(JsValue::UNDEFINED)
+        })
     });
 
     let hid_resize = rec.handle_id.clone();
@@ -599,10 +759,13 @@ fn build_js_mount_handle(
         REGISTRY.with(|r| {
             r.borrow_mut().resize(&hid_resize, w, h, dpr);
         });
-        if let Some(c) = &v_resize.borrow().canvas {
+        let vb = v_resize.borrow();
+        if let Some(c) = &vb.canvas {
             c.set_width((w.max(1.0) * dpr.max(1.0)) as u32);
             c.set_height((h.max(1.0) * dpr.max(1.0)) as u32);
-            paint_slice_canvas(c, &v_resize.borrow());
+        }
+        if let Some(ctx) = &vb.egui_ctx {
+            ctx.request_repaint();
         }
         JsValue::UNDEFINED
     });
@@ -618,9 +781,12 @@ fn build_js_mount_handle(
                 r.borrow_mut().set_panel_slice(&hid_slice, norm);
             });
             v_slice.borrow_mut().set_panel_slice(norm);
-            if let Some(c) = &v_slice.borrow().canvas {
+            let vb = v_slice.borrow();
+            if let Some(c) = &vb.canvas {
                 let _ = c.set_attribute("data-panel-slice", norm.as_str());
-                paint_slice_canvas(c, &v_slice.borrow());
+            }
+            if let Some(ctx) = &vb.egui_ctx {
+                ctx.request_repaint();
             }
             sync_handle_props(&h_slice, &hid_slice);
         }
@@ -665,7 +831,22 @@ fn build_js_mount_handle(
         REGISTRY.with(|r| {
             r.borrow_mut().dispose(&hid_dispose);
         });
-        v_dispose.borrow_mut().canvas = None;
+        let runner = {
+            let mut v = v_dispose.borrow_mut();
+            v.disposed = true;
+            v.parked = true;
+            v.canvas = None;
+            v.runner.take()
+        };
+        if let Some(r) = runner {
+            r.destroy();
+        }
+        LOGIC_OWNER_HANDLE.with(|cell| {
+            let mut owner = cell.borrow_mut();
+            if owner.as_deref() == Some(&hid_dispose) {
+                *owner = None;
+            }
+        });
         sync_handle_props(&h_dispose, &hid_dispose);
         js_sys::Promise::resolve(&JsValue::UNDEFINED)
     });
@@ -704,12 +885,16 @@ pub fn mount_canvas(canvas: HtmlCanvasElement, opts: JsValue) -> js_sys::Promise
             EmbeddedChrome::standalone()
         };
 
-        if primary_app().is_none() {
+        let (primary_runner, primary_ctx) = if primary_app().is_none() {
             PRIMARY_HANDLE_ID.with(|cell| *cell.borrow_mut() = Some(rec.handle_id.clone()));
-            crate::web::start_primary_mount(canvas.clone(), mount_opts, chrome)
+            LOGIC_OWNER_HANDLE.with(|cell| *cell.borrow_mut() = Some(rec.handle_id.clone()));
+            let (runner, ctx) = crate::web::start_primary_mount(canvas.clone(), mount_opts, chrome)
                 .await
                 .map_err(|e| JsValue::from_str(&e))?;
-        }
+            (Some(runner), ctx)
+        } else {
+            (None, None)
+        };
 
         let view = Rc::new(RefCell::new(EffectSliceView {
             handle_id: rec.handle_id.clone(),
@@ -717,9 +902,15 @@ pub fn mount_canvas(canvas: HtmlCanvasElement, opts: JsValue) -> js_sys::Promise
             chrome,
             canvas: Some(canvas.clone()),
             primary: primary_app(),
+            runner: primary_runner,
+            egui_ctx: primary_ctx,
+            parked: false,
+            disposed: false,
         }));
         if PRIMARY_HANDLE_ID.with(|p| p.borrow().as_deref() != Some(&rec.handle_id)) {
-            paint_slice_canvas(&canvas, &view.borrow());
+            start_slice_runner(&view, canvas.clone())
+                .await
+                .map_err(|e| JsValue::from_str(&e))?;
         }
         SLICE_VIEWS.with(|list| list.borrow_mut().push(Rc::clone(&view)));
         Ok(build_js_mount_handle(&rec, view).into())

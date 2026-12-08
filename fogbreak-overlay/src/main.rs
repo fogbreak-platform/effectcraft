@@ -92,14 +92,18 @@ mod web {
         }
 
         fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-            if let Ok(mut w) = self.0.try_borrow_mut() {
+            if mount::is_active_primary_owner()
+                && let Ok(mut w) = self.0.try_borrow_mut()
+            {
                 w.logic(ctx, frame);
             }
         }
 
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             if let Ok(mut w) = self.0.try_borrow_mut() {
-                w.ui(ui, frame);
+                let (slice, chrome) = mount::primary_slice_and_chrome()
+                    .unwrap_or((w.panel_slice, w.chrome));
+                w.render_slice(ui, frame, slice, chrome);
             }
         }
     }
@@ -108,7 +112,7 @@ mod web {
         canvas: web_sys::HtmlCanvasElement,
         mount_opts: MountOptions,
         chrome: EmbeddedChrome,
-    ) -> Result<(), String> {
+    ) -> Result<(eframe::WebRunner, Option<egui::Context>), String> {
         let dark = mount_opts.dark;
         theme::sync_document_theme(dark);
         let _ = persist::load("").await;
@@ -127,11 +131,14 @@ mod web {
         let runner = eframe::WebRunner::new();
         let bridge_for_app = Rc::clone(&bridge);
         let slice = mount_opts.panel_slice;
+        let ctx_slot: Rc<RefCell<Option<egui::Context>>> = Rc::new(RefCell::new(None));
+        let ctx_for_runner = Rc::clone(&ctx_slot);
         runner
             .start(
                 canvas,
                 web_options,
                 Box::new(move |cc| {
+                    *ctx_for_runner.borrow_mut() = Some(cc.egui_ctx.clone());
                     let shared = Rc::new(RefCell::new(build_app(
                         &cc.egui_ctx,
                         Rc::clone(&bridge_for_app),
@@ -145,7 +152,9 @@ mod web {
                 }),
             )
             .await
-            .map_err(|e| format!("WebRunner start failed: {e:?}"))
+            .map_err(|e| format!("WebRunner start failed: {e:?}"))?;
+        let ctx = ctx_slot.borrow().clone();
+        Ok((runner, ctx))
     }
 
     fn build_app(
@@ -303,6 +312,43 @@ mod web {
     }
 
     impl FogbreakEffectApp {
+        pub fn dark(&self) -> bool {
+            self.last_dark
+        }
+
+        pub fn render_slice(
+            &mut self,
+            ui: &mut egui::Ui,
+            frame: &mut eframe::Frame,
+            slice: PanelSlice,
+            chrome: EmbeddedChrome,
+        ) {
+            self.app.ui.show_menu_bar = !chrome.suppress_native_menus();
+            if let Some(pk) = mount::panel_kind_for_slice(slice) {
+                let bg = if self.last_dark {
+                    theme::MONTEREY_SHALE
+                } else {
+                    theme::CARMEL_STONE
+                };
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(bg))
+                    .show(ui, |ui| {
+                        let rect = ui.max_rect();
+                        effectcraft_ui_egui::panels::show(&mut self.app, ui, pk, rect);
+                    });
+            } else {
+                self.app.ui.maximized = None;
+                eframe::App::ui(&mut self.app, ui, frame);
+            }
+            if !self.ready_emitted {
+                self.ready_emitted = true;
+                hide_loading();
+                let rpc_key = self.bridge.borrow().rpc_key.clone();
+                let count = self.bridge.borrow().commands.len();
+                host_bridge::emit_ready(&rpc_key, count);
+            }
+        }
+
         fn sync_dirty_event(&mut self) {
             let dirty = self.app.session.is_dirty();
             let active_comp = self.app.session.state.active_comp.map(|id| id.0);
