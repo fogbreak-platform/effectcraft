@@ -14,6 +14,8 @@ name = "fogbreak-effect"
 path = "src/main.rs"
 
 [dependencies]
+fogbreak-craft-theme = { path = "../../craft-theme" }
+fogbreak-craft-mount = { path = "../../craft-mount" }
 egui = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -40,9 +42,11 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Blob",
     "BlobPropertyBag",
+    "CanvasRenderingContext2d",
     "CustomEvent",
     "CustomEventInit",
     "Document",
+    "DomRect",
     "Element",
     "Event",
     "EventTarget",

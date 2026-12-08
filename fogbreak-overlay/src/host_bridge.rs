@@ -20,7 +20,15 @@ use wasm_bindgen::closure::Closure;
 
 pub const ENGINE_ID: &str = "fogbreak-effect";
 pub const DEFAULT_HOST_KEY: &str = "fogbreakEffectHost";
-pub const CANVAS_ID: &str = "fogbreak_canvas";
+
+pub fn detect_page_canvas() -> Option<web_sys::HtmlCanvasElement> {
+    let doc = web_sys::window()?.document()?;
+    let sel = format!("canvas[data-host=\"page\"][data-engine=\"{ENGINE_ID}\"]");
+    doc.query_selector(&sel)
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+}
 
 struct PendingRpc {
     method: String,
@@ -43,6 +51,7 @@ enum SyncAction {
 pub struct HostBridge {
     pub rpc_key: String,
     pub dark: bool,
+    pub canvas: Option<web_sys::HtmlCanvasElement>,
     pub commands: Vec<Value>,
     ctrl_tx: Sender<ControlRequest>,
     pending_rpcs: VecDeque<PendingRpc>,
@@ -58,11 +67,16 @@ pub struct HostBridge {
 
 pub type SharedBridge = Rc<RefCell<HostBridge>>;
 
-pub fn new_shared(ctrl_tx: Sender<ControlRequest>, dark: bool) -> SharedBridge {
-    let rpc_key = detect_rpc_key();
+pub fn new_shared(
+    ctrl_tx: Sender<ControlRequest>,
+    dark: bool,
+    canvas: Option<web_sys::HtmlCanvasElement>,
+) -> SharedBridge {
+    let rpc_key = detect_rpc_key(canvas.as_ref());
     Rc::new(RefCell::new(HostBridge {
         rpc_key,
         dark,
+        canvas,
         commands: Vec::new(),
         ctrl_tx,
         pending_rpcs: VecDeque::new(),
@@ -110,12 +124,17 @@ fn build_command_catalog(app: &mut EffectcraftApp) -> Vec<Value> {
     out
 }
 
-pub fn detect_rpc_key() -> String {
+pub fn detect_rpc_key(canvas: Option<&web_sys::HtmlCanvasElement>) -> String {
     let fallback = DEFAULT_HOST_KEY.to_string();
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return fallback;
-    };
-    if let Some(el) = doc.get_element_by_id(CANVAS_ID)
+    if let Some(el) = canvas
+        && let Some(key) = el.get_attribute("data-rpc-key")
+    {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(el) = detect_page_canvas()
         && let Some(key) = el.get_attribute("data-rpc-key")
     {
         let trimmed = key.trim();
@@ -303,7 +322,7 @@ fn set_theme_sync(bridge: &SharedBridge, mode: Option<&str>) -> bool {
     dark
 }
 
-fn enqueue_promise(bridge: &SharedBridge, method: &str, params: Value) -> js_sys::Promise {
+pub fn enqueue_promise(bridge: &SharedBridge, method: &str, params: Value) -> js_sys::Promise {
     let b = Rc::clone(bridge);
     let m = method.to_string();
     js_sys::Promise::new(&mut |resolve, reject| {
@@ -462,6 +481,28 @@ fn dispatch_sync(bridge: &SharedBridge, app: &mut EffectcraftApp, ctx: &egui::Co
         "io.importError" => Err(params.get("error").and_then(Value::as_str).unwrap_or("invalid byte payload").to_string()),
         "io.import" => handle_io_import(app, &params),
         "io.export" => handle_io_export(app, &params),
+        "selection.hitTest" => {
+            let slice = params
+                .get("panelSlice")
+                .or_else(|| params.get("panel_slice"))
+                .and_then(Value::as_str)
+                .and_then(fogbreak_craft_mount::PanelSlice::parse)
+                .map_or(fogbreak_craft_mount::PanelSlice::Full, crate::mount::normalize_slice);
+            let q = crate::mount::parse_hit_box(&params, None);
+            let res = crate::mount::hit_test_effect_app(app, slice, &q);
+            serde_json::to_value(&res).map_err(|e| e.to_string())
+        }
+        "beforeStop.readbackReceipt" => {
+            let verb = params.get("verb").and_then(Value::as_str).unwrap_or("before_stop");
+            let slice = params
+                .get("panelSlice")
+                .or_else(|| params.get("panel_slice"))
+                .and_then(Value::as_str)
+                .and_then(fogbreak_craft_mount::PanelSlice::parse)
+                .map_or(fogbreak_craft_mount::PanelSlice::Full, crate::mount::normalize_slice);
+            let receipt = crate::mount::build_readback_receipt(app, slice, verb);
+            serde_json::to_value(&receipt).map_err(|e| e.to_string())
+        }
         "handoff.emit" => {
             let target = params.get("target").and_then(Value::as_str).unwrap_or("");
             let payload = params.get("payload").cloned().unwrap_or(Value::Null);
@@ -499,9 +540,26 @@ fn run_command(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, args: Va
 }
 
 fn handle_io_import(app: &mut EffectcraftApp, params: &Value) -> Result<Value, String> {
-    let name = params.get("name").and_then(Value::as_str).unwrap_or("asset");
-    let b64 = params.get("base64").and_then(Value::as_str).ok_or("missing `base64`")?;
-    let bytes = BASE64.decode(b64.trim()).map_err(|e| format!("invalid base64: {e}"))?;
+    let name = params
+        .get("name")
+        .or_else(|| params.get("filename"))
+        .and_then(Value::as_str)
+        .unwrap_or("asset");
+    let bytes = if let Some(b64) = params.get("base64").and_then(Value::as_str) {
+        let clean = b64.split_once("base64,").map_or(b64, |(_, tail)| tail);
+        BASE64.decode(clean.trim()).map_err(|e| format!("invalid base64: {e}"))?
+    } else if let Some(arr) = params.get("bytes").or_else(|| params.get("data")).and_then(Value::as_array) {
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            let n = v.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or("byte array element must be 0..=255")?;
+            out.push(n);
+        }
+        out
+    } else if let Some(text) = params.get("text").or_else(|| params.get("content")).and_then(Value::as_str) {
+        text.as_bytes().to_vec()
+    } else {
+        return Err("missing `base64`, `bytes`, `data`, or `text`".to_string());
+    };
     let len = bytes.len();
     let result = open_or_import_bytes(app, name, bytes)?;
     emit_open(name, len);
@@ -587,9 +645,7 @@ fn encode_image_bytes(fmt: &str, w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>,
 }
 
 fn capture_canvas_png() -> Result<Value, String> {
-    let doc = web_sys::window().and_then(|w| w.document()).ok_or("document unavailable")?;
-    let el = doc.get_element_by_id(CANVAS_ID).ok_or("canvas element not found")?;
-    let canvas: web_sys::HtmlCanvasElement = el.dyn_into().map_err(|_| "element is not a canvas".to_string())?;
+    let canvas = detect_page_canvas().ok_or("canvas element not found")?;
     let url = canvas.to_data_url_with_type("image/png").map_err(|_| "canvas capture failed".to_string())?;
     Ok(json!({
         "dataUrl": url,
@@ -725,7 +781,7 @@ fn emit_event(suffix: &str, detail: &Value) {
         return;
     };
     let _ = win.dispatch_event(&ev);
-    if let Some(canvas) = win.document().and_then(|d| d.get_element_by_id(CANVAS_ID)) {
+    if let Some(canvas) = detect_page_canvas() {
         let _ = canvas.dispatch_event(&ev);
     }
 }

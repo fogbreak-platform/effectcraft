@@ -5,9 +5,14 @@
 
 #[cfg(target_arch = "wasm32")]
 mod host_bridge;
+#[cfg(target_arch = "wasm32")]
+mod mount;
 mod theme;
 #[cfg(target_arch = "wasm32")]
 pub mod web_host;
+
+#[cfg(target_arch = "wasm32")]
+pub use mount::mount_canvas;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
@@ -16,8 +21,27 @@ fn main() {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
-    wasm_bindgen_futures::spawn_local(async {
-        if let Err(err) = web::start().await {
+    let Some(canvas) = host_bridge::detect_page_canvas() else {
+        // Module loaded for explicit mount_canvas(canvas, opts); do not steal or fail.
+        return;
+    };
+    let dark = theme::initial_dark_mode();
+    let embedded = canvas
+        .get_attribute("data-embedded-chrome")
+        .is_some_and(|v| v == "true");
+    let chrome = if embedded {
+        fogbreak_craft_theme::EmbeddedChrome::embedded()
+    } else {
+        fogbreak_craft_theme::EmbeddedChrome::standalone()
+    };
+    let opts = fogbreak_craft_mount::MountOptions {
+        engine_id: mount::ENGINE_ID.to_string(),
+        embedded_chrome: embedded,
+        dark,
+        ..fogbreak_craft_mount::MountOptions::default()
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(err) = web::start_primary_mount(canvas, opts, chrome).await {
             web::show_error(&err);
             host_bridge::emit_failed(&err);
         }
@@ -27,17 +51,19 @@ fn main() {
 #[cfg(target_arch = "wasm32")]
 mod web {
     use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::mpsc;
 
     use effectcraft_engine::Session;
     use effectcraft_ui_egui::theme::ThemeKind;
     use effectcraft_ui_egui::{ControlRequest, EffectcraftApp, gpu_failure};
+    use fogbreak_craft_mount::{MountOptions, PanelSlice};
+    use fogbreak_craft_theme::EmbeddedChrome;
     use crate::web_host::{audio, browse, files, persist, storage};
     use serde_json::json;
-    use wasm_bindgen::JsCast;
 
-    use crate::{host_bridge, theme};
+    use crate::{host_bridge, mount, theme};
 
     type PendingAction = Box<dyn FnOnce(&mut EffectcraftApp)>;
 
@@ -47,19 +73,43 @@ mod web {
     }
 
     pub struct FogbreakEffectApp {
-        app: EffectcraftApp,
+        pub app: EffectcraftApp,
+        pub chrome: EmbeddedChrome,
+        pub panel_slice: PanelSlice,
         bridge: host_bridge::SharedBridge,
         last_dark: bool,
         last_dirty: Option<(bool, Option<u64>, String)>,
         ready_emitted: bool,
     }
 
-    pub async fn start() -> Result<(), String> {
-        let doc = web_sys::window().and_then(|w| w.document()).ok_or("document unavailable")?;
-        let canvas_el = doc.get_element_by_id(host_bridge::CANVAS_ID).ok_or("canvas element not found")?;
-        let canvas: web_sys::HtmlCanvasElement = canvas_el.dyn_into().map_err(|_| "element is not a canvas".to_string())?;
+    struct RunnerApp(Rc<RefCell<FogbreakEffectApp>>);
 
-        let dark = theme::initial_dark_mode();
+    impl eframe::App for RunnerApp {
+        fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+            if let Ok(mut w) = self.0.try_borrow_mut() {
+                w.raw_input_hook(ctx, raw_input);
+            }
+        }
+
+        fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+            if let Ok(mut w) = self.0.try_borrow_mut() {
+                w.logic(ctx, frame);
+            }
+        }
+
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+            if let Ok(mut w) = self.0.try_borrow_mut() {
+                w.ui(ui, frame);
+            }
+        }
+    }
+
+    pub async fn start_primary_mount(
+        canvas: web_sys::HtmlCanvasElement,
+        mount_opts: MountOptions,
+        chrome: EmbeddedChrome,
+    ) -> Result<(), String> {
+        let dark = mount_opts.dark;
         theme::sync_document_theme(dark);
         let _ = persist::load("").await;
         audio::install_unlock();
@@ -67,22 +117,42 @@ mod web {
         storage::refresh();
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
-        let bridge = host_bridge::new_shared(ctrl_tx, dark);
+        let bridge = host_bridge::new_shared(ctrl_tx, dark, Some(canvas.clone()));
         host_bridge::install(&bridge)?;
 
+        // Enforce WgpuSetup::Existing only (never allocate a second WebGL context outside @fogbreak/gpu-budget).
         let runner = eframe::WebRunner::new();
-        let bridge_for_app = std::rc::Rc::clone(&bridge);
+        let bridge_for_app = Rc::clone(&bridge);
+        let slice = mount_opts.panel_slice;
         runner
             .start(
                 canvas,
                 eframe::WebOptions::default(),
-                Box::new(move |cc| Ok(Box::new(build_app(&cc.egui_ctx, bridge_for_app, ctrl_rx, dark)))),
+                Box::new(move |cc| {
+                    let shared = Rc::new(RefCell::new(build_app(
+                        &cc.egui_ctx,
+                        Rc::clone(&bridge_for_app),
+                        ctrl_rx,
+                        dark,
+                        slice,
+                        chrome,
+                    )));
+                    mount::register_primary(Rc::clone(&shared), bridge_for_app);
+                    Ok(Box::new(RunnerApp(shared)))
+                }),
             )
             .await
             .map_err(|e| format!("WebRunner start failed: {e:?}"))
     }
 
-    fn build_app(ctx: &egui::Context, bridge: host_bridge::SharedBridge, ctrl_rx: mpsc::Receiver<ControlRequest>, dark: bool) -> FogbreakEffectApp {
+    fn build_app(
+        ctx: &egui::Context,
+        bridge: host_bridge::SharedBridge,
+        ctrl_rx: mpsc::Receiver<ControlRequest>,
+        dark: bool,
+        slice: PanelSlice,
+        chrome: EmbeddedChrome,
+    ) -> FogbreakEffectApp {
         effectcraft_ui_egui::framework::install_headless(ctx);
         EffectcraftApp::install_ime_reset_hooks(ctx);
         CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
@@ -107,13 +177,17 @@ mod web {
         app.set_theme(ctx, theme_kind);
 
         host_bridge::attach_ctx(&bridge, ctx, &mut app);
-        FogbreakEffectApp {
+        let mut out = FogbreakEffectApp {
             app,
+            chrome,
+            panel_slice: slice,
             bridge,
             last_dark: dark,
             last_dirty: None,
             ready_emitted: false,
-        }
+        };
+        mount::apply_slice_and_chrome(&mut out, slice, chrome);
+        out
     }
 
     fn build_session() -> Session {
