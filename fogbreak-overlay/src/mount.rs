@@ -29,6 +29,75 @@ thread_local! {
     static PRIMARY_BRIDGE: RefCell<Option<SharedBridge>> = const { RefCell::new(None) };
     static PRIMARY_HANDLE_ID: RefCell<Option<String>> = const { RefCell::new(None) };
     static SLICE_VIEWS: RefCell<Vec<Rc<RefCell<EffectSliceView>>>> = const { RefCell::new(Vec::new()) };
+    static SHARED_WGPU: RefCell<Option<eframe::egui_wgpu::WgpuSetupExisting>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Debug)]
+struct WebDisplay;
+
+impl eframe::wgpu::rwh::HasDisplayHandle for WebDisplay {
+    fn display_handle(
+        &self,
+    ) -> Result<eframe::wgpu::rwh::DisplayHandle<'_>, eframe::wgpu::rwh::HandleError> {
+        Ok(eframe::wgpu::rwh::DisplayHandle::web())
+    }
+}
+
+/// Initializes or reuses the singleton shared WebGPU/WebGL2 device and returns
+/// `WgpuSetupExisting` for `eframe::egui_wgpu::WgpuSetup::Existing`.
+pub async fn ensure_existing_wgpu(
+    canvas: &HtmlCanvasElement,
+) -> Result<eframe::egui_wgpu::WgpuSetupExisting, String> {
+    if let Some(cached) = SHARED_WGPU.with(|cell| cell.borrow().clone()) {
+        return Ok(cached);
+    }
+    let descriptor = eframe::wgpu::InstanceDescriptor {
+        backends: eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL,
+        display: Some(Box::new(WebDisplay)),
+        ..eframe::wgpu::InstanceDescriptor::new_without_display_handle().with_env()
+    };
+    let instance = eframe::wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
+    let surface = instance
+        .create_surface(eframe::wgpu::SurfaceTarget::Canvas(canvas.clone()))
+        .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
+    let adapter = instance
+        .request_adapter(&eframe::wgpu::RequestAdapterOptions {
+            power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("failed to request wgpu adapter: {e}"))?;
+    let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
+        eframe::wgpu::Limits::downlevel_webgl2_defaults()
+    } else {
+        eframe::wgpu::Limits::default()
+    };
+    let max_tex = 8192.min(adapter.limits().max_texture_dimension_2d);
+    let required_limits = eframe::wgpu::Limits {
+        max_texture_dimension_2d: max_tex,
+        ..base_limits
+    };
+    let (device, queue) = adapter
+        .request_device(&eframe::wgpu::DeviceDescriptor {
+            label: Some("fogbreak-effect-wgpu-device"),
+            required_limits,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("failed to request wgpu device: {e}"))?;
+    drop(surface);
+    let existing = eframe::egui_wgpu::WgpuSetupExisting {
+        instance,
+        adapter,
+        device,
+        queue,
+    };
+    SHARED_WGPU.with(|cell| {
+        *cell.borrow_mut() = Some(existing.clone());
+    });
+    Ok(existing)
 }
 
 /// Normalizes a requested `PanelSlice` to the slices supported by Fogbreak Effect.

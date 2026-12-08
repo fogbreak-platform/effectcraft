@@ -121,13 +121,16 @@ mod web {
         host_bridge::install(&bridge)?;
 
         // Enforce WgpuSetup::Existing only (never allocate a second WebGL context outside @fogbreak/gpu-budget).
+        let existing = mount::ensure_existing_wgpu(&canvas).await?;
+        let mut web_options = eframe::WebOptions::default();
+        web_options.wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::Existing(existing);
         let runner = eframe::WebRunner::new();
         let bridge_for_app = Rc::clone(&bridge);
         let slice = mount_opts.panel_slice;
         runner
             .start(
                 canvas,
-                eframe::WebOptions::default(),
+                web_options,
                 Box::new(move |cc| {
                     let shared = Rc::new(RefCell::new(build_app(
                         &cc.egui_ctx,
